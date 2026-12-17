@@ -15,11 +15,11 @@ const TOOLBAR_CLASS: &str = "BCGPToolBar:";
 const CLASS_NAME: &str = "VxAceEditorParallaxButtons";
 const TIPS: [&str; 2] = ["Layers below the player (F2)", "Layers above the player (F3)"];
 
-// The layout copies the toolbar's, in its client area: its last button,
-// Playtest, ends at x 758; a separator is 2 pixels wide with 3 on each side;
-// buttons are 26 by 24 pixels, side by side, with the icon 5 pixels in from
-// the button's left and 4 below the toolbar's top.
-const LEFT: i32 = 759;
+// The layout copies the toolbar's, in its client area: the buttons start
+// where its last button, Playtest, ends (see overlay::Build); a separator is
+// 2 pixels wide with 3 on each side; buttons are 26 by 24 pixels, side by
+// side, with the icon 5 pixels in from the button's left and 4 below the
+// toolbar's top.
 const SEPARATOR_X: i32 = 3;
 const FIRST_BUTTON: i32 = 8;
 const BUTTON_W: i32 = 26;
@@ -121,7 +121,7 @@ unsafe fn add_to_toolbar(hwnd: HWND) {
     if hwnd.is_null() || (!window.is_null() && IsWindow(window) != 0) {
         return;
     }
-    let Some(toolbar) = find_toolbar(GetAncestor(hwnd, GA_ROOT)) else {
+    let (Some(toolbar), Some(build)) = (find_toolbar(GetAncestor(hwnd, GA_ROOT)), overlay::build()) else {
         return;
     };
     let mut client = RECT::default();
@@ -131,7 +131,7 @@ unsafe fn add_to_toolbar(hwnd: HWND) {
         wide(CLASS_NAME).as_ptr(),
         core::ptr::null(),
         WS_CHILD | WS_VISIBLE,
-        LEFT,
+        build.toolbar_end,
         0,
         WIDTH,
         client.bottom,

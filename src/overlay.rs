@@ -34,10 +34,38 @@ const PLAYER_DEPTH: i32 = 100;
 /// change in the map properties dialog.
 const NOTE_INTERVAL: u32 = 500;
 
-// Code and fields of the map view in the Steam build of the editor.
+/// An editor build on Steam. Its default branch has Workshop support; its
+/// "original" branch has the editor from before that. Both have the same map
+/// view code and fields, at different addresses.
+pub struct Build {
+    name: &'static str,
+    /// How many bytes before the Workshop build's the map view code is.
+    code_shift: usize,
+    /// The exception handler OnDraw pushes, the only address in the checked
+    /// code that differs between the builds.
+    on_draw_handler: u32,
+    /// Where the toolbar's last button, Playtest, ends, in toolbar client
+    /// pixels. The Workshop build has one more button before it.
+    pub toolbar_end: i32,
+}
+
+const BUILDS: [Build; 2] = [
+    Build { name: "Steam, with Workshop", code_shift: 0, on_draw_handler: 0x892c2f, toolbar_end: 759 },
+    Build { name: "Steam, original branch", code_shift: 0x29820, on_draw_handler: 0x85c3bf, toolbar_end: 733 },
+];
+
+/// The index in BUILDS of the running editor's build, once install finds it.
+static BUILD: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// The running editor's build, after install has patched it.
+pub fn build() -> Option<&'static Build> {
+    BUILDS.get(BUILD.load(Relaxed))
+}
+
+// Code and fields of the map view, at the Workshop build's addresses.
 /// OnDraw, which starts with push ebp; mov ebp, esp; push -1; push <handler>.
 const ON_DRAW: usize = 0x4e9b10;
-const ON_DRAW_CODE: &[u8] = &[0x55, 0x8b, 0xec, 0x6a, 0xff, 0x68, 0x2f, 0x2c, 0x89, 0x00];
+const ON_DRAW_START: &[u8] = &[0x55, 0x8b, 0xec, 0x6a, 0xff, 0x68];
 /// The tile method, whose frame holds the tile's x at [ebp+8] and y at
 /// [ebp+0xc]. It saves `this` at [ebp-0x1bc] and passes x and y on here.
 const TILE_ARGS: usize = 0x4e9fc3;
@@ -113,26 +141,34 @@ thread_local! {
 /// only thread that may call Ruby.
 pub unsafe fn install() -> bool {
     UI_THREAD.store(GetCurrentThreadId(), Relaxed);
+    let Some(index) = BUILDS.iter().position(|b| is_running(b)) else {
+        crate::log!("this editor build is not one this DLL knows, layers stay off");
+        return false;
+    };
+    let build = &BUILDS[index];
+    let at = |addr: usize| patch::exe_addr(addr - build.code_shift);
+    let Some(on_draw_orig) = patch::detour(at(ON_DRAW), 5, on_draw as *const () as usize) else {
+        crate::log!("could not allocate the OnDraw detour, layers stay off");
+        return false;
+    };
+    ORIG_ON_DRAW.store(on_draw_orig, Relaxed);
+    ORIG_DRAW_LAYER.store(patch::redirect_call(at(UPPER_LAYER_CALL), upper_layer_stub as *const () as usize), Relaxed);
+    BUILD.store(index, Relaxed);
+    crate::log!("editor build: {}", build.name);
+    true
+}
+
+/// True when the running editor has the code `build` patches and relies on.
+unsafe fn is_running(build: &Build) -> bool {
+    let on_draw = [ON_DRAW_START, &build.on_draw_handler.to_le_bytes()].concat();
     let checks = [
-        (ON_DRAW, ON_DRAW_CODE),
+        (ON_DRAW, on_draw.as_slice()),
         (TILE_ARGS, TILE_ARGS_CODE),
         (UPPER_LAYER, UPPER_LAYER_CODE),
         (STRIP_ORIGIN, STRIP_ORIGIN_CODE),
         (TILE_SIZE_READ, TILE_SIZE_READ_CODE),
     ];
-    for (addr, code) in checks {
-        if !patch::matches(patch::exe_addr(addr), code) {
-            crate::log!("the editor's code at {addr:x} is not the expected one, layers stay off");
-            return false;
-        }
-    }
-    let Some(on_draw_orig) = patch::detour(patch::exe_addr(ON_DRAW), 5, on_draw as *const () as usize) else {
-        crate::log!("could not allocate the OnDraw detour, layers stay off");
-        return false;
-    };
-    ORIG_ON_DRAW.store(on_draw_orig, Relaxed);
-    ORIG_DRAW_LAYER.store(patch::redirect_call(patch::exe_addr(UPPER_LAYER_CALL), upper_layer_stub as *const () as usize), Relaxed);
-    true
+    checks.iter().all(|&(addr, code)| patch::matches(patch::exe_addr(addr - build.code_shift), code))
 }
 
 /// Repaints the map view and the toolbar buttons after the layers shown

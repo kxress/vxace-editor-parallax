@@ -48,7 +48,7 @@ Changes to the note or the images show up within a second.
 - Only layers with `move: 32` and `zoom: 100` are drawn, the ones fixed to the map. A layer that scrolls at its own speed has no fixed place in the editor.
 - Opacity and blend are drawn; hue and tone are not.
 - Images must be PNG.
-- Works with the Steam build of the editor. On any other build it leaves the editor as it is.
+- Works with both Steam builds of the editor: the default branch, with Workshop support, and the `original` branch. On any other build it leaves the editor as it is.
 - The copy shares its settings, such as window layout and recent projects, with the Steam editor.
 
 ## Build
