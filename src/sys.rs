@@ -1,0 +1,257 @@
+// Win32 declarations this DLL uses. Declared by hand to keep the build small.
+#![allow(non_camel_case_types, clippy::upper_case_acronyms)]
+
+use core::ffi::c_void;
+
+pub type HANDLE = *mut c_void;
+pub type HMODULE = HANDLE;
+pub type HWND = HANDLE;
+pub type HGDIOBJ = HANDLE;
+pub type HHOOK = HANDLE;
+pub type HDC = HANDLE;
+pub type BOOL = i32;
+pub type HOOKPROC = unsafe extern "system" fn(i32, usize, isize) -> isize;
+pub type WNDPROC = unsafe extern "system" fn(HWND, u32, usize, isize) -> isize;
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct POINT {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RECT {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BITMAP {
+    pub bm_type: i32,
+    pub bm_width: i32,
+    pub bm_height: i32,
+    pub bm_width_bytes: i32,
+    pub bm_planes: u16,
+    pub bm_bits_pixel: u16,
+    pub bm_bits: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BITMAPINFOHEADER {
+    pub bi_size: u32,
+    pub bi_width: i32,
+    pub bi_height: i32,
+    pub bi_planes: u16,
+    pub bi_bit_count: u16,
+    pub bi_compression: u32,
+    pub bi_size_image: u32,
+    pub bi_x_pels_per_meter: i32,
+    pub bi_y_pels_per_meter: i32,
+    pub bi_clr_used: u32,
+    pub bi_clr_important: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DIBSECTION {
+    pub bm: BITMAP,
+    pub bmih: BITMAPINFOHEADER,
+    pub bitfields: [u32; 3],
+    pub section: HANDLE,
+    pub offset: u32,
+}
+
+#[repr(C)]
+pub struct WNDCLASSW {
+    pub style: u32,
+    pub wnd_proc: WNDPROC,
+    pub cls_extra: i32,
+    pub wnd_extra: i32,
+    pub instance: HMODULE,
+    pub icon: HANDLE,
+    pub cursor: HANDLE,
+    pub background: HANDLE,
+    pub menu_name: *const u16,
+    pub class_name: *const u16,
+}
+
+#[repr(C)]
+pub struct PAINTSTRUCT {
+    pub hdc: HDC,
+    pub erase: BOOL,
+    pub paint: RECT,
+    pub restore: BOOL,
+    pub inc_update: BOOL,
+    pub reserved: [u8; 32],
+}
+
+#[repr(C)]
+pub struct TRACKMOUSEEVENT {
+    pub size: u32,
+    pub flags: u32,
+    pub hwnd: HWND,
+    pub hover_time: u32,
+}
+
+/// The first version of TOOLINFOW, which every version of the tooltip
+/// control accepts.
+#[repr(C)]
+pub struct TOOLINFOW {
+    pub size: u32,
+    pub flags: u32,
+    pub hwnd: HWND,
+    pub id: usize,
+    pub rect: RECT,
+    pub instance: HMODULE,
+    pub text: *const u16,
+}
+
+#[repr(C)]
+pub struct INITCOMMONCONTROLSEX {
+    pub size: u32,
+    pub icc: u32,
+}
+
+#[repr(C)]
+pub struct MSG {
+    pub hwnd: HWND,
+    pub message: u32,
+    pub wparam: usize,
+    pub lparam: isize,
+    pub time: u32,
+    pub pt: POINT,
+}
+
+pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+pub const MEM_COMMIT: u32 = 0x1000;
+pub const MEM_RESERVE: u32 = 0x2000;
+pub const DLL_PROCESS_ATTACH: u32 = 1;
+pub const GA_ROOT: u32 = 2;
+pub const WH_GETMESSAGE: i32 = 3;
+pub const HC_ACTION: i32 = 0;
+pub const PM_REMOVE: usize = 1;
+pub const WM_NULL: u32 = 0;
+pub const WM_KEYDOWN: u32 = 0x0100;
+pub const WM_PAINT: u32 = 0x000f;
+pub const WM_ERASEBKGND: u32 = 0x0014;
+pub const WM_MOUSEMOVE: u32 = 0x0200;
+pub const WM_LBUTTONDOWN: u32 = 0x0201;
+pub const WM_LBUTTONUP: u32 = 0x0202;
+pub const WM_CAPTURECHANGED: u32 = 0x0215;
+pub const WM_MOUSELEAVE: u32 = 0x02a3;
+pub const WS_CHILD: u32 = 0x4000_0000;
+pub const WS_VISIBLE: u32 = 0x1000_0000;
+pub const WS_POPUP: u32 = 0x8000_0000;
+pub const WS_EX_TOPMOST: u32 = 0x8;
+pub const WS_EX_NOPARENTNOTIFY: u32 = 0x4;
+pub const CW_USEDEFAULT: i32 = 0x8000_0000_u32 as i32;
+pub const GW_HWNDNEXT: u32 = 2;
+pub const GW_CHILD: u32 = 5;
+pub const IDC_ARROW: usize = 32512;
+pub const TME_LEAVE: u32 = 2;
+pub const TTS_ALWAYSTIP: u32 = 0x1;
+pub const TTS_NOPREFIX: u32 = 0x2;
+pub const TTF_SUBCLASS: u32 = 0x10;
+pub const TTM_ADDTOOLW: u32 = 0x0432;
+pub const ICC_BAR_CLASSES: u32 = 0x4;
+pub const DIB_RGB_COLORS: u32 = 0;
+pub const VK_F2: usize = 0x71;
+pub const VK_F3: usize = 0x72;
+pub const VK_F4: usize = 0x73;
+
+#[link(name = "kernel32")]
+extern "system" {
+    pub fn GetModuleHandleW(name: *const u16) -> HMODULE;
+    pub fn GetModuleFileNameW(module: HMODULE, buf: *mut u16, size: u32) -> u32;
+    pub fn LoadLibraryW(name: *const u16) -> HMODULE;
+    pub fn GetProcAddress(module: HMODULE, name: *const u8) -> *const c_void;
+    pub fn VirtualProtect(addr: *const c_void, size: usize, new: u32, old: *mut u32) -> BOOL;
+    pub fn VirtualAlloc(addr: *const c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
+    pub fn FlushInstructionCache(process: HANDLE, addr: *const c_void, size: usize) -> BOOL;
+    pub fn GetCurrentProcess() -> HANDLE;
+    pub fn DisableThreadLibraryCalls(module: HMODULE) -> BOOL;
+    pub fn GetTickCount() -> u32;
+    pub fn GetCurrentThreadId() -> u32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    pub fn GetClassNameW(hwnd: HWND, buf: *mut u16, size: i32) -> i32;
+    pub fn GetDlgCtrlID(hwnd: HWND) -> i32;
+    pub fn GetAncestor(hwnd: HWND, flags: u32) -> HWND;
+    pub fn IsWindow(hwnd: HWND) -> BOOL;
+    pub fn InvalidateRect(hwnd: HWND, rect: *const RECT, erase: BOOL) -> BOOL;
+    pub fn SetWindowsHookExW(id: i32, proc: HOOKPROC, module: HMODULE, thread: u32) -> HHOOK;
+    pub fn CallNextHookEx(hook: HHOOK, code: i32, wparam: usize, lparam: isize) -> isize;
+    pub fn GetWindow(hwnd: HWND, cmd: u32) -> HWND;
+    pub fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> BOOL;
+    pub fn RegisterClassW(class: *const WNDCLASSW) -> u16;
+    pub fn CreateWindowExW(
+        ex_style: u32,
+        class: *const u16,
+        name: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: HWND,
+        menu: HANDLE,
+        instance: HMODULE,
+        param: *const c_void,
+    ) -> HWND;
+    pub fn DefWindowProcW(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize;
+    pub fn SendMessageW(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize;
+    pub fn LoadCursorW(instance: HMODULE, name: *const u16) -> HANDLE;
+    pub fn BeginPaint(hwnd: HWND, paint: *mut PAINTSTRUCT) -> HDC;
+    pub fn EndPaint(hwnd: HWND, paint: *const PAINTSTRUCT) -> BOOL;
+    pub fn SetCapture(hwnd: HWND) -> HWND;
+    pub fn ReleaseCapture() -> BOOL;
+    pub fn TrackMouseEvent(track: *mut TRACKMOUSEEVENT) -> BOOL;
+}
+
+#[link(name = "comctl32")]
+extern "system" {
+    pub fn InitCommonControlsEx(init: *const INITCOMMONCONTROLSEX) -> BOOL;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    pub fn GetObjectW(obj: HGDIOBJ, size: i32, out: *mut c_void) -> i32;
+    pub fn GdiFlush() -> BOOL;
+    pub fn SetDIBitsToDevice(
+        dc: HDC,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        src_x: i32,
+        src_y: i32,
+        start_scan: u32,
+        lines: u32,
+        bits: *const c_void,
+        info: *const BITMAPINFOHEADER,
+        usage: u32,
+    ) -> i32;
+}
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+pub fn from_wide(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+pub unsafe fn class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    from_wide(&buf)
+}

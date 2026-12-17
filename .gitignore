@@ -1,0 +1,5 @@
+/target
+/editor
+/sandbox
+*.log
+/registry-backup

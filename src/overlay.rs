@@ -1,0 +1,393 @@
+// Draws the open map's fog layers on the editor's map view.
+//
+// The map view's OnDraw paints one tile row at a time into a 32-bit DIB
+// section, the row strip, and then blits the strip to the window. For each
+// tile it calls the view's tile method, which draws, in order: the
+// background, tile layers A to C, the upper tile layer, the grid, and the
+// events or regions. OnDraw draws the tile cursor after that.
+//
+// Two patches put the layers between the upper tile layer and the grid, so
+// the grid, events, regions and cursor stay on top:
+// - OnDraw is detoured to `on_draw`, which decides once per paint which
+//   layers to draw.
+// - The tile method's call that draws the upper tile layer goes to
+//   `upper_layer_stub`, which draws the layers on the tile after it.
+
+use crate::fog_image::{mul, FogImage};
+use crate::fog_note::{self, Fog};
+use crate::patch;
+use crate::sys::*;
+use core::ffi::c_void;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+const MAP_VIEW_CLASS: &str = "AfxFrameOrView90su";
+const MAP_VIEW_ID: i32 = 59649;
+/// Fogs deeper than this draw above the player in game.
+const PLAYER_DEPTH: i32 = 100;
+/// How often the map note is read again, in milliseconds. The note can
+/// change in the map properties dialog.
+const NOTE_INTERVAL: u32 = 500;
+
+// Code and fields of the map view in the Steam build of the editor.
+/// OnDraw, which starts with push ebp; mov ebp, esp; push -1; push <handler>.
+const ON_DRAW: usize = 0x4e9b10;
+const ON_DRAW_CODE: &[u8] = &[0x55, 0x8b, 0xec, 0x6a, 0xff, 0x68, 0x2f, 0x2c, 0x89, 0x00];
+/// The tile method, whose frame holds the tile's x at [ebp+8] and y at
+/// [ebp+0xc]. It saves `this` at [ebp-0x1bc] and passes x and y on here.
+const TILE_ARGS: usize = 0x4e9fc3;
+const TILE_ARGS_CODE: &[u8] = &[0x8b, 0x45, 0x0c, 0x50, 0x8b, 0x4d, 0x08, 0x51, 0x8b, 0x8d, 0x44, 0xfe, 0xff, 0xff];
+/// The tile method drawing the upper tile layer: mov edx, [ebp-0x2c];
+/// push edx; mov ecx, [ebp-0x1bc]; call <draw layer>.
+const UPPER_LAYER: usize = 0x4ea1bd;
+const UPPER_LAYER_CODE: &[u8] = &[0x8b, 0x55, 0xd4, 0x52, 0x8b, 0x8d, 0x44, 0xfe, 0xff, 0xff, 0xe8, 0x74, 0x0a, 0x00, 0x00];
+const UPPER_LAYER_CALL: usize = UPPER_LAYER + 10;
+/// OnDraw setting the strip's drawing origin for a tile: the strip is at
+/// this+0x3058, the origin at strip+0x38 and strip+0x3c.
+const STRIP_ORIGIN: usize = 0x4e9d51;
+const STRIP_ORIGIN_CODE: &[u8] = &[
+    0x8b, 0x85, 0x60, 0xff, 0xff, 0xff, 0x8b, 0x88, 0x58, 0x30, 0x00, 0x00, 0x89, 0x4d, 0x8c, 0x8b, 0x55, 0x8c, 0x8b, 0x45, 0xc4, 0x89, 0x42, 0x38, 0x8b, 0x4d,
+    0x8c, 0xc7, 0x41, 0x3c, 0x00, 0x00, 0x00, 0x00,
+];
+/// The tile method reading the tile size at this+0xaf78.
+const TILE_SIZE_READ: usize = 0x4e9f7f;
+const TILE_SIZE_READ_CODE: &[u8] = &[0x8b, 0x85, 0x44, 0xfe, 0xff, 0xff, 0x8b, 0x88, 0x78, 0xaf, 0x00, 0x00];
+/// CWnd::m_hWnd.
+const VIEW_HWND: usize = 0x20;
+/// Tile size in screen pixels: 32, 16, 8 or 4.
+const VIEW_TILE_SIZE: usize = 0xaf78;
+const VIEW_STRIP: usize = 0x3058;
+const STRIP_BITMAP: usize = 0x2c;
+const STRIP_ORIGIN_X: usize = 0x38;
+const STRIP_ORIGIN_Y: usize = 0x3c;
+
+type OnDrawFn = unsafe extern "thiscall" fn(*mut u8, *mut c_void);
+type DrawLayerFn = unsafe extern "thiscall" fn(*mut u8, usize) -> usize;
+
+static UI_THREAD: AtomicU32 = AtomicU32::new(0);
+static ORIG_ON_DRAW: AtomicUsize = AtomicUsize::new(0);
+static ORIG_DRAW_LAYER: AtomicUsize = AtomicUsize::new(0);
+static LAST_VIEW: AtomicUsize = AtomicUsize::new(0);
+pub static SHOW_LOWER: AtomicBool = AtomicBool::new(true);
+pub static SHOW_UPPER: AtomicBool = AtomicBool::new(true);
+pub static SHOW_ALL: AtomicBool = AtomicBool::new(true);
+
+struct Layer {
+    fog: Fog,
+    image: Arc<FogImage>,
+}
+
+struct Loaded {
+    modified: SystemTime,
+    image: Option<Arc<FogImage>>,
+}
+
+#[derive(Default)]
+struct State {
+    map_id: i32,
+    note: String,
+    /// Map width and height in tiles.
+    map_size: (i32, i32),
+    read_at: Option<u32>,
+    layers: Vec<Layer>,
+    images: HashMap<PathBuf, Loaded>,
+}
+
+/// What the map view's current paint draws on each tile.
+struct Paint {
+    map_size: (i32, i32),
+    layers: Vec<(u8, i32, Arc<FogImage>)>,
+}
+
+thread_local! {
+    static STATE: RefCell<State> = RefCell::new(State::default());
+    static PAINT: RefCell<Option<Paint>> = const { RefCell::new(None) };
+}
+
+/// Patches the map view's drawing. Call it from the editor's UI thread, the
+/// only thread that may call Ruby.
+pub unsafe fn install() -> bool {
+    UI_THREAD.store(GetCurrentThreadId(), Relaxed);
+    let checks = [
+        (ON_DRAW, ON_DRAW_CODE),
+        (TILE_ARGS, TILE_ARGS_CODE),
+        (UPPER_LAYER, UPPER_LAYER_CODE),
+        (STRIP_ORIGIN, STRIP_ORIGIN_CODE),
+        (TILE_SIZE_READ, TILE_SIZE_READ_CODE),
+    ];
+    for (addr, code) in checks {
+        if !patch::matches(patch::exe_addr(addr), code) {
+            crate::log!("the editor's code at {addr:x} is not the expected one, layers stay off");
+            return false;
+        }
+    }
+    let Some(on_draw_orig) = patch::detour(patch::exe_addr(ON_DRAW), 5, on_draw as *const () as usize) else {
+        crate::log!("could not allocate the OnDraw detour, layers stay off");
+        return false;
+    };
+    ORIG_ON_DRAW.store(on_draw_orig, Relaxed);
+    ORIG_DRAW_LAYER.store(patch::redirect_call(patch::exe_addr(UPPER_LAYER_CALL), upper_layer_stub as *const () as usize), Relaxed);
+    true
+}
+
+/// Repaints the map view and the toolbar buttons after the layers shown
+/// change.
+pub fn redraw() {
+    let view = LAST_VIEW.load(Relaxed) as HWND;
+    unsafe {
+        if !view.is_null() && IsWindow(view) != 0 {
+            InvalidateRect(view, core::ptr::null(), 0);
+        }
+    }
+    crate::layer_buttons::redraw();
+}
+
+/// Whether the layers below the player and those above it show.
+pub fn shown() -> (bool, bool) {
+    let all = SHOW_ALL.load(Relaxed);
+    (all && SHOW_LOWER.load(Relaxed), all && SHOW_UPPER.load(Relaxed))
+}
+
+/// Shows the layers below the player when `lower` is true and those above it
+/// when `upper` is.
+pub fn show(lower: bool, upper: bool) {
+    SHOW_ALL.store(true, Relaxed);
+    SHOW_LOWER.store(lower, Relaxed);
+    SHOW_UPPER.store(upper, Relaxed);
+    redraw();
+}
+
+pub unsafe fn in_dialog(hwnd: HWND) -> bool {
+    class_name(GetAncestor(hwnd, GA_ROOT)) == "#32770"
+}
+
+/// The main window's map view, not the one in the map picker dialogs.
+unsafe fn is_map_view(hwnd: HWND) -> bool {
+    GetDlgCtrlID(hwnd) == MAP_VIEW_ID && class_name(hwnd) == MAP_VIEW_CLASS && !in_dialog(hwnd)
+}
+
+unsafe extern "thiscall" fn on_draw(view: *mut u8, dc: *mut c_void) {
+    let paint = catch_unwind(AssertUnwindSafe(|| prepare(view))).ok().flatten();
+    let previous = PAINT.with(|p| p.replace(paint));
+    let orig: OnDrawFn = core::mem::transmute(ORIG_ON_DRAW.load(Relaxed));
+    orig(view, dc);
+    PAINT.with(|p| *p.borrow_mut() = previous);
+}
+
+unsafe fn prepare(view: *mut u8) -> Option<Paint> {
+    let hwnd = *(view.add(VIEW_HWND) as *const HWND);
+    if GetCurrentThreadId() != UI_THREAD.load(Relaxed) || hwnd.is_null() || !is_map_view(hwnd) {
+        return None;
+    }
+    LAST_VIEW.store(hwnd as usize, Relaxed);
+    let (lower, upper) = (SHOW_LOWER.load(Relaxed), SHOW_UPPER.load(Relaxed));
+    if !SHOW_ALL.load(Relaxed) || !(lower || upper) {
+        return None;
+    }
+    STATE.with(|state| {
+        let mut state = state.try_borrow_mut().ok()?;
+        state.refresh();
+        let layers: Vec<_> = state
+            .layers
+            .iter()
+            .filter(|l| if l.fog.depth > PLAYER_DEPTH { upper } else { lower })
+            .filter(|l| l.fog.opacity > 0)
+            .map(|l| (l.fog.opacity.min(255) as u8, l.fog.blend, l.image.clone()))
+            .collect();
+        (!layers.is_empty()).then_some(Paint { map_size: state.map_size, layers })
+    })
+}
+
+/// Replaces the tile method's call that draws the upper tile layer. The
+/// tile method's frame is still current, so its ebp gives the tile.
+#[unsafe(naked)]
+unsafe extern "C" fn upper_layer_stub() {
+    core::arch::naked_asm!(
+        // The call's argument, at [esp+4] on entry, is at [esp+0xc] after
+        // two pushes. x86 computes the address before it moves esp.
+        "push dword ptr [ebp + 0xc]",
+        "push dword ptr [ebp + 8]",
+        "push dword ptr [esp + 0xc]",
+        "push ecx",
+        "call {draw}",
+        "add esp, 16",
+        "ret 4",
+        draw = sym draw_upper_layer,
+    );
+}
+
+extern "C" fn draw_upper_layer(view: *mut u8, layer: usize, x: i32, y: i32) -> usize {
+    let result = unsafe {
+        let orig: DrawLayerFn = core::mem::transmute(ORIG_DRAW_LAYER.load(Relaxed));
+        orig(view, layer)
+    };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        PAINT.with(|paint| {
+            if let Ok(paint) = paint.try_borrow() {
+                if let Some(paint) = paint.as_ref() {
+                    unsafe { paint.draw_tile(view, x, y) };
+                }
+            }
+        })
+    }));
+    result
+}
+
+impl Paint {
+    /// Blends the layers over tile (x, y), which the editor just drew in
+    /// the row strip.
+    unsafe fn draw_tile(&self, view: *mut u8, x: i32, y: i32) {
+        let tile = *(view.add(VIEW_TILE_SIZE) as *const i32);
+        let zoom = match tile {
+            32 => 0,
+            16 => 1,
+            8 => 2,
+            4 => 3,
+            _ => return,
+        };
+        let strip = *(view.add(VIEW_STRIP) as *const *const u8);
+        if strip.is_null() {
+            return;
+        }
+        let origin_x = *(strip.add(STRIP_ORIGIN_X) as *const i32);
+        let origin_y = *(strip.add(STRIP_ORIGIN_Y) as *const i32);
+        let bitmap = *(strip.add(STRIP_BITMAP) as *const HGDIOBJ);
+        let mut dib: DIBSECTION = core::mem::zeroed();
+        let size = core::mem::size_of::<DIBSECTION>() as i32;
+        if bitmap.is_null() || GetObjectW(bitmap, size, &mut dib as *mut _ as *mut _) != size {
+            return;
+        }
+        let (width, height) = (dib.bm.bm_width, dib.bm.bm_height);
+        if dib.bm.bm_bits.is_null() || dib.bm.bm_bits_pixel != 32 || origin_x < 0 || origin_y < 0 || origin_x + tile > width || origin_y + tile > height {
+            return;
+        }
+        let stride = dib.bm.bm_width_bytes as usize;
+        let bottom_up = dib.bmih.bi_height > 0;
+        // The tile's top left corner in map pixels at this zoom.
+        let (left, top) = (x * tile, y * tile);
+        GdiFlush();
+        for (opacity, blend_type, image) in &self.layers {
+            let pixels = image.at_zoom(zoom);
+            let x1 = (left + tile).min(self.map_size.0 * tile).min(pixels.width as i32);
+            let y1 = (top + tile).min(self.map_size.1 * tile).min(pixels.height as i32);
+            let (x0, y0) = (left.max(0), top.max(0));
+            if x0 >= x1 {
+                continue;
+            }
+            for map_y in y0..y1 {
+                let row = origin_y + map_y - top;
+                let line = (if bottom_up { height - 1 - row } else { row }) as usize;
+                let src = &pixels.data[map_y as usize * pixels.width..][x0 as usize..x1 as usize];
+                let dst = (dib.bm.bm_bits as *mut u8).add(line * stride) as *mut u32;
+                let dst = core::slice::from_raw_parts_mut(dst.add((origin_x + x0 - left) as usize), src.len());
+                blend(dst, src, *opacity, *blend_type);
+            }
+        }
+    }
+}
+
+impl State {
+    fn refresh(&mut self) {
+        let map_id = crate::ruby::get_int("($data_system.edit_map_id.to_i rescue 0)").unwrap_or(0);
+        let now = unsafe { GetTickCount() };
+        if map_id == self.map_id && self.read_at.is_some_and(|t| now.wrapping_sub(t) < NOTE_INTERVAL) {
+            return;
+        }
+        if self.read_at.is_none() {
+            crate::log!("project folder: {:?}", std::env::current_dir());
+        }
+        self.read_at = Some(now);
+        let map = |field: &str| format!("($data_maps[{map_id}].{field} rescue nil)");
+        let note = crate::ruby::get_string(&format!("{}.to_s", map("note"))).unwrap_or_default();
+        let width = crate::ruby::get_int(&format!("{}.to_i", map("width"))).unwrap_or(0);
+        let height = crate::ruby::get_int(&format!("{}.to_i", map("height"))).unwrap_or(0);
+        let changed = map_id != self.map_id || note != self.note;
+        self.map_id = map_id;
+        self.note = note;
+        self.map_size = (width, height);
+        let mut layers = Vec::new();
+        for fog in fog_note::parse(&self.note) {
+            // In game such a fog scrolls at its own speed, so no fixed place
+            // in the editor matches where the player sees it. Drawn anyway,
+            // it would lead to tiles placed in the wrong spot.
+            if fog.move_rate != 32 || fog.zoom != 100.0 {
+                if changed {
+                    crate::log!("map {map_id}: skipped fog {} {:?}, it does not move with the map (move {}, zoom {})", fog.id, fog.name, fog.move_rate, fog.zoom);
+                }
+                continue;
+            }
+            if changed && fog.hue != 0 {
+                crate::log!("map {map_id}: fog {} {:?} has hue {}, drawn without it", fog.id, fog.name, fog.hue);
+            }
+            if let Some(image) = self.image(&fog.name, changed) {
+                layers.push(Layer { fog, image });
+            }
+        }
+        // A stable sort keeps note order for equal depths.
+        layers.sort_by_key(|l| l.fog.depth);
+        if changed {
+            let names: Vec<_> = layers.iter().map(|l| format!("{} (depth {})", l.fog.name, l.fog.depth)).collect();
+            crate::log!("map {map_id} ({width}x{height}): layers {names:?}");
+        }
+        self.layers = layers;
+    }
+
+    /// Loads Graphics/Fogs/<name>.png from the project folder, again when
+    /// the file changed since the last load.
+    fn image(&mut self, name: &str, log_missing: bool) -> Option<Arc<FogImage>> {
+        let path = PathBuf::from("Graphics/Fogs").join(format!("{name}.png"));
+        let modified = match std::fs::metadata(&path).and_then(|m| m.modified()) {
+            Ok(t) => t,
+            Err(e) => {
+                if log_missing {
+                    crate::log!("{}: {e}", path.display());
+                }
+                return None;
+            }
+        };
+        if let Some(loaded) = self.images.get(&path).filter(|l| l.modified == modified) {
+            return loaded.image.clone();
+        }
+        let started = unsafe { GetTickCount() };
+        let image = match FogImage::load(&path) {
+            Ok(image) => {
+                crate::log!("loaded {} in {} ms", path.display(), unsafe { GetTickCount() }.wrapping_sub(started));
+                Some(Arc::new(image))
+            }
+            Err(e) => {
+                crate::log!("{}: {e}", path.display());
+                None
+            }
+        };
+        self.images.insert(path, Loaded { modified, image: image.clone() });
+        image
+    }
+}
+
+/// Blends premultiplied `src` over `dst` like an RGSS sprite with the given
+/// opacity and blend type: 0 normal, 1 add, 2 subtract.
+fn blend(dst: &mut [u32], src: &[u32], opacity: u8, blend_type: i32) {
+    for (d, &s) in dst.iter_mut().zip(src) {
+        let alpha = mul((s >> 24) as u8, opacity);
+        if alpha == 0 {
+            continue;
+        }
+        let mut out = *d & 0xff00_0000;
+        for shift in [0, 8, 16] {
+            let sc = mul((s >> shift) as u8, opacity);
+            let dc = (*d >> shift) as u8;
+            let v = match blend_type {
+                1 => dc.saturating_add(sc),
+                2 => dc.saturating_sub(sc),
+                _ => sc.saturating_add(mul(dc, 255 - alpha)),
+            };
+            out |= (v as u32) << shift;
+        }
+        *d = out;
+    }
+}
