@@ -1,12 +1,14 @@
 // Proxy RGSS301.dll for the RPG Maker VX Ace editor. The editor loads it in
 // place of the original, which is renamed to RGSS301_orig.dll. forward.rs
 // passes every export through except RGSSInitialize3, which this file wraps
-// to patch the map view's drawing and add the layer keys and buttons.
+// to patch the map view's drawing, add the layer keys and buttons and keep
+// this DLL out of projects (see game_runtime.rs).
 #![allow(non_snake_case)]
 
 mod fog_image;
 mod fog_note;
 mod forward;
+mod game_runtime;
 mod hotkeys;
 mod layer_buttons;
 mod log;
@@ -33,11 +35,15 @@ pub unsafe extern "system" fn DllMain(module: HMODULE, reason: u32, _reserved: *
     1
 }
 
-fn own_dir() -> std::path::PathBuf {
+/// This DLL's path.
+pub fn own_path() -> std::path::PathBuf {
     let mut buf = [0u16; 1024];
     let len = unsafe { GetModuleFileNameW(SELF_MODULE.load(Ordering::SeqCst) as HMODULE, buf.as_mut_ptr(), buf.len() as u32) };
-    let path = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
-    path.parent().map(|p| p.to_path_buf()).unwrap_or_default()
+    std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+fn own_dir() -> std::path::PathBuf {
+    own_path().parent().map(|p| p.to_path_buf()).unwrap_or_default()
 }
 
 /// This DLL's module handle.
@@ -73,6 +79,7 @@ pub unsafe extern "C" fn RGSSInitialize3(_module: HMODULE) -> usize {
     let init = GetProcAddress(orig, c"RGSSInitialize3".as_ptr() as *const u8);
     let result = core::mem::transmute::<*const c_void, InitFn>(init)(orig);
     ruby::init(orig);
+    game_runtime::install();
     if overlay::install() {
         hotkeys::install();
         layer_buttons::install();

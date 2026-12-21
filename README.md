@@ -19,6 +19,10 @@ To install by hand instead:
 
 To uninstall, delete the copy and the Start menu shortcut.
 
+When you save a project, the editor copies its `RGSS301.dll` into the project's `System` folder, as it always does. The game can't run with the DLL from the release, so since 0.1.2 the DLL makes the editor copy `RGSS301_orig.dll` to `System/RGSS301.dll` instead.
+
+A project saved with 0.1.0 or 0.1.1 has the DLL from the release in `System`, and its game crashes on start. To fix it, open the project with 0.1.2, or with the Steam editor, and save it once (Ctrl+S), even if nothing changed.
+
 ## Use
 
 The editor draws each `<fog effect>` block in the map note:
